@@ -53,6 +53,7 @@ dependencies = [
 [project.optional-dependencies]
 passlib = ["passlib==1.7.4"]
 cache = ["watchdog==6.0.0"]
+s3 = ["boto3>=1.40"]
 
 # --- Extra metadata ---
 
@@ -74,6 +75,7 @@ main = "pypiserver:paste_app_factory"
 auto = "pypiserver.backend:get_file_backend"
 simple-dir = "pypiserver.backend:SimpleFileBackend"
 cached-dir = "pypiserver.backend:CachingFileBackend"
+s3 = "pypiserver.backend_s3:S3Backend"
 
 # --- Build system ---
 
