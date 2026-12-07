@@ -66,9 +66,9 @@ except ImportError:
 
 from pypiserver.backend import (
     Backend,
+    BackendNotFound,
     BackendProxy,
     IBackend,
-    BackendNotFound,
     get_all_backends,
 )
 
@@ -184,6 +184,14 @@ def health_endpoint_arg(arg: str) -> str:
         "alphanumeric characters, hyphens, forward slashes and underscores. "
         f"In other words, make sure to match the following regex: {rule_regex}"
     )
+
+
+def backend_set_arg(item: str) -> t.Tuple[str, str]:
+    """Parse one ``--backend-set KEY=VALUE`` item. The value may contain ``=``."""
+    key, sep, value = item.partition("=")
+    if not sep or not key:
+        raise argparse.ArgumentTypeError(f"expected KEY=VALUE, got {item!r}")
+    return key, value
 
 
 def html_file_arg(arg: t.Optional[str]) -> str:
@@ -530,6 +538,7 @@ def get_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--backend-set",
         metavar="KEY=VALUE",
+        type=backend_set_arg,
         nargs="+",
         action="extend",
         default=[],
@@ -625,6 +634,10 @@ class _ConfigCommon:
         self.roots = roots
         self.hash_algo = hash_algo
         self.backend_arg = backend_arg
+        # The backend itself is created on first use, but an unknown name
+        # must fail at startup, not on the first request.
+        if backend_arg not in get_all_backends():
+            self.get_backend(backend_arg)
 
         # Derived properties are directly based on other properties and are not
         # included in equality checks.
@@ -636,6 +649,9 @@ class _ConfigCommon:
         # The first package directory is considered the root. This is used
         # for uploads.
         self.package_root = self.roots[0]
+        # Storage backend settings (``--backend-set KEY=VALUE``); only the
+        # ``run`` command accepts them, other commands get none.
+        self.backend_args: t.Dict[str, str] = {}
         self._backend = None
 
     @property
@@ -682,9 +698,12 @@ class _ConfigCommon:
         backends = get_all_backends()
 
         if arg not in backends:
-            raise BackendNotFound("Backend with name {} not found".format(arg))
+            raise BackendNotFound(
+                f"Backend {arg!r} not found; available: "
+                + ", ".join(sorted(backends))
+            )
 
-        return BackendProxy(backends[arg](self))
+        return BackendProxy(backends[arg].load()(self))
 
     def with_updates(self: TConf, **kwargs: t.Any) -> TConf:
         """Create a new config with the specified updates.
@@ -792,9 +811,7 @@ class RunConfig(_ConfigCommon):
             "log_res_frmt": namespace.log_res_frmt,
             "log_err_frmt": namespace.log_err_frmt,
             "server_base_url": namespace.server_base_url,
-            "backend_args": dict(
-                arg.split("=") for arg in namespace.backend_set
-            ),
+            "backend_args": dict(namespace.backend_set),
         }
 
     def get_auther(

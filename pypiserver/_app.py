@@ -14,7 +14,6 @@ import defusedxml.minidom
 from defusedxml.common import DefusedXmlException
 
 from pypiserver.backend import PackageNotFound
-
 from pypiserver.config import RunConfig
 
 from . import __version__
@@ -375,12 +374,43 @@ def list_packages():
     return template(tmpl, links=links)
 
 
+def _mimetype(filename: str) -> str:
+    return mimetypes.guess_type(filename)[0] or "application/octet-stream"
+
+
+def _stream_size(fp) -> int | None:
+    """Size of a package stream, if the backend's stream can tell it."""
+    size = getattr(fp, "content_length", None)
+    if isinstance(size, int):
+        return size
+    if getattr(fp, "seekable", lambda: False)():
+        pos = fp.tell()
+        size = fp.seek(0, os.SEEK_END) - pos
+        fp.seek(pos)
+        return size
+    return None
+
+
 @app.route("/packages/:filename#.*#")
 @auth("download")
 def server_static(filename):
     try:
         with config.backend.package(filename) as fp:
-            response = HTTPResponse(body=fp)
+            path = getattr(fp, "name", None)
+            if isinstance(path, str) and os.path.isfile(path):
+                # A local file: let bottle serve it, which keeps Content-Type,
+                # Content-Length, Last-Modified, Range and HEAD support.
+                response = static_file(
+                    os.path.basename(path),
+                    root=os.path.dirname(path),
+                    mimetype=_mimetype(filename),
+                )
+            else:
+                response = HTTPResponse(body=fp)
+                response.content_type = _mimetype(filename)
+                size = _stream_size(fp)
+                if size is not None:
+                    response.content_length = size
             if config.cache_control:
                 response.set_header(
                     "Cache-Control", f"public, max-age={config.cache_control}"

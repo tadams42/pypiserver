@@ -1,11 +1,11 @@
 import abc
-from contextlib import contextmanager
 import functools
 import hashlib
 import itertools
 import logging
 import os
 import typing as t
+from contextlib import contextmanager
 from pathlib import Path
 
 from .cache import ENABLE_CACHING, CacheManager
@@ -17,6 +17,8 @@ from .pkg_helpers import (
 )
 
 if t.TYPE_CHECKING:
+    from importlib.metadata import EntryPoint
+
     from .config import _ConfigCommon as Configuration
 
 
@@ -82,6 +84,14 @@ class IBackend(abc.ABC):
     @abc.abstractmethod
     @contextmanager
     def package(self, filename: str) -> t.Generator[t.BinaryIO, t.Any, None]:
+        """Yield a readable binary stream with the package's contents.
+
+        Raise ``PackageNotFound`` if there is no such package. If the stream is
+        a local file (its ``name`` is a path to it), it is served with full
+        HTTP support (Range, Last-Modified, HEAD). Otherwise, a seekable
+        stream, or one with an integer ``content_length`` attribute, gets a
+        Content-Length header.
+        """
         pass
 
 
@@ -199,10 +209,9 @@ class SimpleFileBackend(Backend):
         if is_listed_path(filename):
             for root in self.roots:
                 candidate = root.joinpath(filename)
-                if candidate.exists():
-                    fd = candidate.open("rb")
-                    yield fd
-                    fd.close()
+                if candidate.is_file():
+                    with candidate.open("rb") as fd:
+                        yield fd
                     return
         else:
             raise BackingFileInvalid(
@@ -211,7 +220,7 @@ class SimpleFileBackend(Backend):
                 )
             )
 
-        raise BackingFileNotFound("Could not find package".format(filename))
+        raise BackingFileNotFound(f"Could not find package {filename}")
 
 
 class CachingFileBackend(SimpleFileBackend):
@@ -318,11 +327,12 @@ def get_file_backend(config: "Configuration") -> Backend:
     return SimpleFileBackend(config)
 
 
-def get_all_backends() -> t.Mapping[str, type]:
+def get_all_backends() -> t.Mapping[str, "EntryPoint"]:
+    """Installed storage backends (``pypiserver_backends`` entry points), by
+    name. Nothing is imported until the chosen one is ``load()``-ed."""
     from importlib.metadata import entry_points
 
-    backend_plugins = entry_points(group="pypiserver_backends")
-    return {p.name: p.load() for p in backend_plugins}
+    return {ep.name: ep for ep in entry_points(group="pypiserver_backends")}
 
 
 PkgFunc = t.TypeVar("PkgFunc", bound=t.Callable[..., t.Iterable[PkgFile]])
