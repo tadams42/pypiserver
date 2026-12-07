@@ -1,11 +1,13 @@
 """Pluggable storage backends: discovery, configuration and package serving."""
 
+import gc
 import io
 import pathlib
 import typing as t
 from contextlib import contextmanager
 
 import pytest
+import webob
 import webtest
 
 from pypiserver import app as make_app
@@ -150,11 +152,19 @@ class MemoryBackend(Backend):
     def digest(self, pkg: PkgFile) -> t.Optional[str]:
         return None
 
+    open_streams = 0
+
     @contextmanager
     def package(self, filename: str) -> t.Generator[t.BinaryIO, t.Any, None]:
         if filename not in self.files:
             raise BackingFileNotFound(filename)
-        yield io.BytesIO(self.files[filename])
+        stream = io.BytesIO(self.files[filename])
+        MemoryBackend.open_streams += 1
+        try:
+            yield stream
+        finally:
+            stream.close()
+            MemoryBackend.open_streams -= 1
 
 
 @pytest.fixture
@@ -184,3 +194,15 @@ def test_stream_download_guesses_type(stream_app):
 
 def test_stream_download_missing(stream_app):
     stream_app.get("/packages/nope-1.0.tar.gz", status=404)
+
+
+def test_stream_stays_open_until_the_server_closes_the_body(stream_app):
+    """WSGI servers (e.g. gunicorn) read the body after the app returns, and
+    then close it; the backend's stream must stay open in between."""
+    environ = webob.Request.blank(f"/packages/{WHEEL}").environ
+    body = stream_app.app(environ, lambda status, headers: None)
+    gc.collect()
+    assert MemoryBackend.open_streams == 1
+    assert b"".join(body) == CONTENT
+    body.close()
+    assert MemoryBackend.open_streams == 0

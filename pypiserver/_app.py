@@ -2,9 +2,11 @@ import logging
 import mimetypes
 import os
 import re
+import typing as t
 import xmlrpc.client as xmlrpclib
 import zipfile
 from collections import defaultdict, namedtuple
+from contextlib import ExitStack
 from io import BytesIO
 from json import dumps
 from urllib.parse import quote, urljoin, urlparse
@@ -391,34 +393,58 @@ def _stream_size(fp) -> int | None:
     return None
 
 
+class _ClosingStream:
+    """A response body that ends the backend's ``package()`` context when the
+    WSGI server closes it, i.e. only after the body has been sent."""
+
+    def __init__(self, fp, on_close: t.Callable[[], None]):
+        self._fp = fp
+        self._on_close = on_close
+
+    def read(self, size: int = -1) -> bytes:
+        return self._fp.read(size)
+
+    def close(self) -> None:
+        self._on_close()
+
+
 @app.route("/packages/:filename#.*#")
 @auth("download")
 def server_static(filename):
+    stack = ExitStack()
     try:
-        with config.backend.package(filename) as fp:
-            path = getattr(fp, "name", None)
-            if isinstance(path, str) and os.path.isfile(path):
-                # A local file: let bottle serve it, which keeps Content-Type,
-                # Content-Length, Last-Modified, Range and HEAD support.
-                response = static_file(
-                    os.path.basename(path),
-                    root=os.path.dirname(path),
-                    mimetype=_mimetype(filename),
-                )
-            else:
-                response = HTTPResponse(body=fp)
-                response.content_type = _mimetype(filename)
-                size = _stream_size(fp)
-                if size is not None:
-                    response.content_length = size
-            if config.cache_control:
-                response.set_header(
-                    "Cache-Control", f"public, max-age={config.cache_control}"
-                )
-            yield response
-            return
+        fp = stack.enter_context(config.backend.package(filename))
     except PackageNotFound:
-        yield HTTPError(404, f"Not Found ({filename} does not exist)\n\n")
+        stack.close()
+        return HTTPError(404, f"Not Found ({filename} does not exist)\n\n")
+
+    try:
+        path = getattr(fp, "name", None)
+        if isinstance(path, str) and os.path.isfile(path):
+            # A local file: let bottle serve it (it opens the file itself),
+            # which keeps Content-Type, Content-Length, Last-Modified, Range
+            # and HEAD support.
+            stack.close()
+            response = static_file(
+                os.path.basename(path),
+                root=os.path.dirname(path),
+                mimetype=_mimetype(filename),
+            )
+        else:
+            size = _stream_size(fp)
+            response = HTTPResponse(body=_ClosingStream(fp, stack.close))
+            response.content_type = _mimetype(filename)
+            if size is not None:
+                response.content_length = size
+    except BaseException:
+        stack.close()
+        raise
+
+    if config.cache_control:
+        response.set_header(
+            "Cache-Control", f"public, max-age={config.cache_control}"
+        )
+    return response
 
 
 @app.route("/:project/json")
