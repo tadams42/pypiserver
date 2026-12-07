@@ -70,6 +70,11 @@ pypi-server = "pypiserver.__main__:main"
 [project.entry-points."paste.app_factory"]
 main = "pypiserver:paste_app_factory"
 
+[project.entry-points.pypiserver_backends]
+auto = "pypiserver.backend:get_file_backend"
+simple-dir = "pypiserver.backend:SimpleFileBackend"
+cached-dir = "pypiserver.backend:CachingFileBackend"
+
 # --- Build system ---
 
 [build-system]

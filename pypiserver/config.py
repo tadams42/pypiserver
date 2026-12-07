@@ -67,10 +67,9 @@ except ImportError:
 from pypiserver.backend import (
     Backend,
     BackendProxy,
-    CachingFileBackend,
     IBackend,
-    SimpleFileBackend,
-    get_file_backend,
+    BackendNotFound,
+    get_all_backends,
 )
 
 # The `passlib` requirement is optional, so we need to verify its import here.
@@ -308,7 +307,6 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--backend",
         default=DEFAULTS.BACKEND,
-        choices=("auto", "simple-dir", "cached-dir"),
         dest="backend_arg",
         help=(
             "A backend implementation. Keep the default 'auto' to automatically"
@@ -529,6 +527,15 @@ def get_parser() -> argparse.ArgumentParser:
         ),
     )
 
+    run_parser.add_argument(
+        "--backend-set",
+        metavar="KEY=VALUE",
+        nargs="+",
+        action="extend",
+        default=[],
+        help="Pass arguments to the storage backend in key=value format",
+    )
+
     update_parser = subparsers.add_parser(
         "update",
         help=textwrap.dedent(
@@ -629,8 +636,13 @@ class _ConfigCommon:
         # The first package directory is considered the root. This is used
         # for uploads.
         self.package_root = self.roots[0]
+        self._backend = None
 
-        self.backend = self.get_backend(backend_arg)
+    @property
+    def backend(self):
+        if not self._backend:
+            self._backend = self.get_backend(self.backend_arg)
+        return self._backend
 
     @classmethod
     def from_namespace(
@@ -667,15 +679,12 @@ class _ConfigCommon:
         return levels.get(self.verbosity, logging.NOTSET)
 
     def get_backend(self, arg: str) -> IBackend:
-        available_backends: t.Dict[str, BackendFactory] = {
-            "auto": get_file_backend,
-            "simple-dir": SimpleFileBackend,
-            "cached-dir": CachingFileBackend,
-        }
+        backends = get_all_backends()
 
-        backend = available_backends[arg]
+        if arg not in backends:
+            raise BackendNotFound("Backend with name {} not found".format(arg))
 
-        return BackendProxy(backend(self))
+        return BackendProxy(backends[arg](self))
 
     def with_updates(self: TConf, **kwargs: t.Any) -> TConf:
         """Create a new config with the specified updates.
@@ -735,11 +744,11 @@ class RunConfig(_ConfigCommon):
         log_res_frmt: str,
         log_err_frmt: str,
         server_base_url: str,
+        backend_args: t.Dict[str, str],
         auther: t.Optional[t.Callable[[str, str], bool]] = None,
         **kwargs: t.Any,
     ) -> None:
         """Construct a RuntimeConfig."""
-        super().__init__(**kwargs)
         self.port = port
         self.host = host
         self.authenticate = authenticate
@@ -756,8 +765,10 @@ class RunConfig(_ConfigCommon):
         self.log_err_frmt = log_err_frmt
         self.server_base_url = server_base_url
         # Derived properties
+        super().__init__(**kwargs)
         self._derived_properties = self._derived_properties + ("auther",)
         self.auther = self.get_auther(auther)
+        self.backend_args = backend_args
 
     @classmethod
     def kwargs_from_namespace(
@@ -781,6 +792,9 @@ class RunConfig(_ConfigCommon):
             "log_res_frmt": namespace.log_res_frmt,
             "log_err_frmt": namespace.log_err_frmt,
             "server_base_url": namespace.server_base_url,
+            "backend_args": dict(
+                arg.split("=") for arg in namespace.backend_set
+            ),
         }
 
     def get_auther(
@@ -949,6 +963,7 @@ class Config:
             return RunConfig.from_namespace(parsed)
         if parsed.cmd == "update":
             return UpdateConfig.from_namespace(parsed)
+
         raise SystemExit(parser.format_usage())
 
     @staticmethod
